@@ -3,15 +3,11 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(unsafe_code)]
 
-#[cfg(not(feature = "std"))]
 extern crate alloc;
 
-#[cfg(not(feature = "std"))]
-use alloc::{
-    borrow::{Cow, ToOwned},
-    boxed::Box,
-    string::{String, ToString},
-};
+use alloc::borrow::Cow;
+use alloc::boxed::Box;
+use alloc::string::String;
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::convert::TryFrom;
@@ -24,8 +20,6 @@ use core::str::FromStr;
 use memchr::{memchr, memchr2, memchr_iter, memrchr};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-#[cfg(feature = "std")]
-use std::borrow::Cow;
 
 /// A [RFC 3987](https://www.ietf.org/rfc/rfc3987.html) IRI reference.
 ///
@@ -320,6 +314,14 @@ impl<T: Deref<Target = str>> IriRef<T> {
             Some(&self.iri[self.positions.query_end + 1..])
         }
     }
+
+    #[inline]
+    fn convert_inner<U: From<T>>(self) -> IriRef<U> {
+        IriRef {
+            iri: self.iri.into(),
+            positions: self.positions,
+        }
+    }
 }
 
 impl<Lft: PartialEq<Rhs>, Rhs> PartialEq<IriRef<Rhs>> for IriRef<Lft> {
@@ -450,77 +452,56 @@ impl FromStr for IriRef<String> {
 
     #[inline]
     fn from_str(iri: &str) -> Result<Self, IriParseError> {
-        Self::parse(iri.to_owned())
+        IriRef::parse(iri).map(Self::from)
     }
 }
 
 impl<'a> From<IriRef<&'a str>> for IriRef<String> {
     #[inline]
     fn from(iri: IriRef<&'a str>) -> Self {
-        Self {
-            iri: iri.iri.into(),
-            positions: iri.positions,
-        }
+        iri.convert_inner()
     }
 }
 
 impl<'a> From<IriRef<Cow<'a, str>>> for IriRef<String> {
     #[inline]
     fn from(iri: IriRef<Cow<'a, str>>) -> Self {
-        Self {
-            iri: iri.iri.into(),
-            positions: iri.positions,
-        }
+        iri.convert_inner()
     }
 }
 
 impl From<IriRef<Box<str>>> for IriRef<String> {
     #[inline]
     fn from(iri: IriRef<Box<str>>) -> Self {
-        Self {
-            iri: iri.iri.into(),
-            positions: iri.positions,
-        }
+        iri.convert_inner()
     }
 }
 
 impl<'a> From<IriRef<&'a str>> for IriRef<Cow<'a, str>> {
     #[inline]
     fn from(iri: IriRef<&'a str>) -> Self {
-        Self {
-            iri: iri.iri.into(),
-            positions: iri.positions,
-        }
+        iri.convert_inner()
     }
 }
 
 impl From<IriRef<String>> for IriRef<Cow<'_, str>> {
     #[inline]
     fn from(iri: IriRef<String>) -> Self {
-        Self {
-            iri: iri.iri.into(),
-            positions: iri.positions,
-        }
+        iri.convert_inner()
     }
 }
 
 impl<'a> From<&'a IriRef<String>> for IriRef<&'a str> {
     #[inline]
     fn from(iri: &'a IriRef<String>) -> Self {
-        Self {
-            iri: &iri.iri,
-            positions: iri.positions,
-        }
+        iri.as_ref()
     }
 }
 
 impl<'a> From<&'a IriRef<Cow<'a, str>>> for IriRef<&'a str> {
     #[inline]
     fn from(iri: &'a IriRef<Cow<'a, str>>) -> Self {
-        Self {
-            iri: &iri.iri,
-            positions: iri.positions,
-        }
+        iri.as_ref()
     }
 }
 
@@ -696,142 +677,75 @@ impl<T: Deref<Target = str>> Iri<T> {
         &self,
         abs: &Iri<T2>,
     ) -> Result<IriRef<String>, IriRelativizeError> {
-        let base = self;
         let abs_authority = abs.authority();
-        let base_authority = base.authority();
+        let base_authority = self.authority();
         let abs_path = abs.path();
-        let base_path = base.path();
+        let base_path = self.path();
         let abs_query = abs.query();
-        let base_query = base.query();
+        let base_query = self.query();
 
-        // We validate the path, resolving algorithm eats /. and /.. in hierarchical path
+        // Resolution removes dot segments from hierarchical paths.
         if has_dot_segment(abs_path) {
             return Err(IriRelativizeError {});
         }
 
-        if abs.scheme() != base.scheme()
+        let positions = abs.0.positions;
+        let (start, path_prefix) = if abs.scheme() != self.scheme()
             || abs_authority.is_none()
                 && (base_authority.is_some()
                     || abs_path.is_empty()
                         && (!base_path.is_empty() || abs_query.is_none() && base_query.is_some()))
-            || abs_path
-                // Might confuse with a scheme
-                .split_once(':')
-                .is_some_and(|(candidate_scheme, _)| !candidate_scheme.contains('/'))
+            // A colon in the first path segment could be read as a scheme delimiter.
+            || find_scheme_end_for_iri_ref(abs_path.as_bytes()) != 0
         {
-            return Ok(IriRef {
-                iri: abs.0.to_string(),
-                positions: abs.0.positions,
-            });
-        }
-        if abs_authority != base_authority
+            (0, "")
+        } else if abs_authority != base_authority
             // the resolution algorithm does not handle empty paths:
             || abs_path.is_empty() && (!base_path.is_empty() || base_query.is_some())
             // confusion with authority:
             || abs_path.starts_with("//")
         {
-            return Ok(IriRef {
-                iri: abs.0[abs.0.positions.scheme_end..].to_string(),
-                positions: IriElementsPositions {
-                    scheme_end: 0,
-                    authority_end: abs.0.positions.authority_end - abs.0.positions.scheme_end,
-                    path_end: abs.0.positions.path_end - abs.0.positions.scheme_end,
-                    query_end: abs.0.positions.query_end - abs.0.positions.scheme_end,
-                },
-            });
-        }
-        if abs_path != base_path || abs_query.is_none() && base_query.is_some() {
-            let number_of_shared_characters = abs_path
+            (positions.scheme_end, "")
+        } else if abs_path != base_path || abs_query.is_none() && base_query.is_some() {
+            let shared_bytes = abs_path
                 .bytes()
                 .zip(base_path.bytes())
                 .take_while(|(l, r)| l == r)
                 .count();
-            // We decrease until finding a /
-            let number_of_shared_characters = abs_path.as_bytes()[..number_of_shared_characters]
-                .iter()
-                .rposition(|c| *c == b'/')
-                .map_or(0, |n| n + 1);
-            return if abs_path[number_of_shared_characters..].starts_with('/')
-                || base_path[number_of_shared_characters..].contains('/')
-                || abs_path[number_of_shared_characters..].contains(':')
+            let shared_path_end =
+                memrchr(b'/', &abs_path.as_bytes()[..shared_bytes]).map_or(0, |i| i + 1);
+            let remaining_path = &abs_path[shared_path_end..];
+            if remaining_path.starts_with('/')
+                || base_path[shared_path_end..].contains('/')
+                || remaining_path.contains(':')
             {
-                // We output the full path because we have a / or an empty end
                 if !abs_path.starts_with('/') && !base_path.is_empty() {
-                    // We output the full IRI because we have a path that does not start with /,
-                    // so it can't be considered as absolute
-                    Ok(IriRef {
-                        iri: abs.0.to_string(),
-                        positions: abs.0.positions,
-                    })
+                    (0, "")
                 } else {
-                    Ok(IriRef {
-                        iri: abs.0[abs.0.positions.authority_end..].to_string(),
-                        positions: IriElementsPositions {
-                            scheme_end: 0,
-                            authority_end: 0,
-                            path_end: abs.0.positions.path_end - abs.0.positions.authority_end,
-                            query_end: abs.0.positions.query_end - abs.0.positions.authority_end,
-                        },
-                    })
+                    (positions.authority_end, "")
                 }
-            } else if abs_path[number_of_shared_characters..].is_empty() {
-                // We use "."
-                let mut iri = String::with_capacity(
-                    abs.0.len() - abs.0.positions.authority_end - number_of_shared_characters + 1,
-                );
-                iri.push('.');
-                iri.push_str(&abs.0[abs.0.positions.authority_end + number_of_shared_characters..]);
-                Ok(IriRef {
-                    iri,
-                    positions: IriElementsPositions {
-                        scheme_end: 0,
-                        authority_end: 0,
-                        path_end: abs.0.positions.path_end
-                            - abs.0.positions.authority_end
-                            - number_of_shared_characters
-                            + 1,
-                        query_end: abs.0.positions.query_end
-                            - abs.0.positions.authority_end
-                            - number_of_shared_characters
-                            + 1,
-                    },
-                })
+            } else if remaining_path.is_empty() {
+                (positions.path_end, ".")
             } else {
-                // We just override the last element
-                Ok(IriRef {
-                    iri: abs.0[abs.0.positions.authority_end + number_of_shared_characters..]
-                        .to_string(),
-                    positions: IriElementsPositions {
-                        scheme_end: 0,
-                        authority_end: 0,
-                        path_end: abs.0.positions.path_end
-                            - abs.0.positions.authority_end
-                            - number_of_shared_characters,
-                        query_end: abs.0.positions.query_end
-                            - abs.0.positions.authority_end
-                            - number_of_shared_characters,
-                    },
-                })
-            };
-        }
-        if abs_query != base_query {
-            return Ok(IriRef {
-                iri: abs.0[abs.0.positions.path_end..].to_string(),
-                positions: IriElementsPositions {
-                    scheme_end: 0,
-                    authority_end: 0,
-                    path_end: 0,
-                    query_end: abs.0.positions.query_end - abs.0.positions.path_end,
-                },
-            });
-        }
+                (positions.authority_end + shared_path_end, "")
+            }
+        } else if abs_query != base_query {
+            (positions.path_end, "")
+        } else {
+            (positions.query_end, "")
+        };
+
+        let suffix = &abs.as_str()[start..];
+        let mut iri = String::with_capacity(path_prefix.len() + suffix.len());
+        iri.push_str(path_prefix);
+        iri.push_str(suffix);
         Ok(IriRef {
-            iri: abs.0[abs.0.positions.query_end..].to_string(),
+            iri,
             positions: IriElementsPositions {
-                scheme_end: 0,
-                authority_end: 0,
-                path_end: 0,
-                query_end: 0,
+                scheme_end: positions.scheme_end.saturating_sub(start),
+                authority_end: positions.authority_end.saturating_sub(start),
+                path_end: positions.path_end.saturating_sub(start) + path_prefix.len(),
+                query_end: positions.query_end.saturating_sub(start) + path_prefix.len(),
             },
         })
     }
@@ -1107,7 +1021,7 @@ impl FromStr for Iri<String> {
 
     #[inline]
     fn from_str(iri: &str) -> Result<Self, IriParseError> {
-        Self::parse(iri.to_owned())
+        Iri::parse(iri).map(Self::from)
     }
 }
 
@@ -1149,14 +1063,14 @@ impl From<Iri<String>> for Iri<Cow<'_, str>> {
 impl<'a> From<&'a Iri<String>> for Iri<&'a str> {
     #[inline]
     fn from(iri: &'a Iri<String>) -> Self {
-        Self(iri.0.as_ref())
+        iri.as_ref()
     }
 }
 
 impl<'a> From<&'a Iri<Cow<'a, str>>> for Iri<&'a str> {
     #[inline]
     fn from(iri: &'a Iri<Cow<'a, str>>) -> Self {
-        Self(iri.0.as_ref())
+        iri.as_ref()
     }
 }
 
@@ -1392,24 +1306,23 @@ fn validate_iri<T: Deref<Target = str>>(iri: &Iri<T>) -> Result<(), IriParseErro
     if !iri.0.is_absolute() {
         return Err(IriParseErrorKind::NoScheme.into());
     }
-    validate_iri_ref(&iri.0)?;
-    Ok(())
+    validate_iri_ref(&iri.0)
 }
 
 #[inline]
 fn validate_iri_ref<T: Deref<Target = str>>(iri: &IriRef<T>) -> Result<(), IriParseError> {
-    if iri.positions.scheme_end > 0 {
-        validate_scheme(&iri.iri[..iri.positions.scheme_end - 1])?;
+    if let Some(scheme) = iri.scheme() {
+        validate_scheme(scheme)?;
     }
-    if iri.positions.authority_end > iri.positions.scheme_end {
-        validate_authority(&iri.iri[iri.positions.scheme_end + 2..iri.positions.authority_end])?;
+    if let Some(authority) = iri.authority() {
+        validate_authority(authority)?;
     }
-    validate_path(&iri.iri[iri.positions.authority_end..iri.positions.path_end])?;
-    if iri.positions.query_end > iri.positions.path_end {
-        validate_query(&iri.iri[iri.positions.path_end + 1..iri.positions.query_end])?;
+    validate_path(iri.path())?;
+    if let Some(query) = iri.query() {
+        validate_query(query)?;
     }
-    if iri.iri.len() > iri.positions.query_end {
-        validate_fragment(&iri.iri[iri.positions.query_end + 1..])?;
+    if let Some(fragment) = iri.fragment() {
+        validate_fragment(fragment)?;
     }
     Ok(())
 }
@@ -1450,33 +1363,17 @@ fn validate_scheme(scheme: &str) -> Result<(), IriParseError> {
 
 #[inline]
 fn validate_authority(authority: &str) -> Result<(), IriParseError> {
-    const UNRESERVED_SUB_DELIMS_TWO_DOTS: [bool; 256] = {
-        let mut allowed = [false; 256];
-        set_unreserved(&mut allowed);
-        set_sub_delims(&mut allowed);
-        allowed[b':' as usize] = true;
-        allowed
-    };
-    const UNRESERVED_SUB_DELIMS: [bool; 256] = {
-        let mut allowed = [false; 256];
-        set_unreserved(&mut allowed);
-        set_sub_delims(&mut allowed);
-        allowed
-    };
-
     let mut remaining_authority = authority;
     if remaining_authority
         .bytes()
         .all(|c| UNRESERVED_SUB_DELIMS[usize::from(c)])
     {
         return Ok(()); // All bytes are ok
-    };
+    }
     if let Some(username_index) = memchr(b'@', remaining_authority.as_bytes()) {
         let username = &remaining_authority[..username_index];
         remaining_authority = &remaining_authority[username_index + 1..];
-        validate_code_point_or_echar(username, UNRESERVED_SUB_DELIMS_TWO_DOTS, |c| {
-            c.is_ascii() && UNRESERVED_SUB_DELIMS_TWO_DOTS[c as usize] || is_ucschar(c)
-        })?;
+        validate_code_point_or_echar(username, &UNRESERVED_SUB_DELIMS_OR_COLON, is_ucschar)?;
     }
     if let Some(remaining_authority) = remaining_authority.strip_prefix('[') {
         // IP v6 or vfuture
@@ -1499,17 +1396,14 @@ fn validate_authority(authority: &str) -> Result<(), IriParseError> {
             validate_port(&remaining_authority[port_index + 1..])?;
             remaining_authority = &remaining_authority[..port_index];
         }
-        let host = remaining_authority;
-        validate_code_point_or_echar(host, UNRESERVED_SUB_DELIMS, |c| {
-            c.is_ascii() && UNRESERVED_SUB_DELIMS[c as usize] || is_ucschar(c)
-        })?;
+        validate_code_point_or_echar(remaining_authority, &UNRESERVED_SUB_DELIMS, is_ucschar)?;
     }
     Ok(())
 }
 
 #[inline]
 fn validate_ip(ip: &str) -> Result<(), IriParseError> {
-    if ip.starts_with('v') || ip.starts_with('V') {
+    if let Some(ip) = ip.strip_prefix(['v', 'V']) {
         validate_ip_v_future(ip)
     } else if let Err(error) = Ipv6Addr::from_str(ip) {
         Err(IriParseErrorKind::InvalidHostIp(error).into())
@@ -1521,26 +1415,13 @@ fn validate_ip(ip: &str) -> Result<(), IriParseError> {
 // IPvFuture      = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
 #[inline]
 fn validate_ip_v_future(ip: &str) -> Result<(), IriParseError> {
-    const UNRESERVED_SUB_DELIMS_TWO_DOTS: [bool; 256] = {
-        let mut allowed = [false; 256];
-        set_unreserved(&mut allowed);
-        set_sub_delims(&mut allowed);
-        allowed[b':' as usize] = true;
-        allowed
-    };
-
-    let Some(mut ip) = ip.strip_prefix(['v', 'V']) else {
-        return Err(
-            IriParseErrorKind::InvalidHostCharacter(ip.chars().next().unwrap_or_default()).into(),
-        );
-    };
     let version_size = ip.bytes().take_while(|c| c.is_ascii_hexdigit()).count();
     if version_size == 0 {
         return Err(
             IriParseErrorKind::InvalidHostCharacter(ip.chars().next().unwrap_or_default()).into(),
         );
     }
-    ip = &ip[version_size..];
+    let ip = &ip[version_size..];
     let Some(ip) = ip.strip_prefix('.') else {
         return Err(
             IriParseErrorKind::InvalidHostCharacter(ip.chars().next().unwrap_or_default()).into(),
@@ -1548,15 +1429,11 @@ fn validate_ip_v_future(ip: &str) -> Result<(), IriParseError> {
     };
     if ip.is_empty() {
         return Err(IriParseErrorKind::InvalidHostCharacter(']').into());
-    };
-    let mut chars = ip.bytes();
-    for c in &mut chars {
-        if !UNRESERVED_SUB_DELIMS_TWO_DOTS[usize::from(c)] {
+    }
+    for (index, c) in ip.bytes().enumerate() {
+        if !UNRESERVED_SUB_DELIMS_OR_COLON[usize::from(c)] {
             return Err(IriParseErrorKind::InvalidHostCharacter(
-                ip[ip.len() - chars.len() - 1..]
-                    .chars()
-                    .next()
-                    .unwrap_or_default(),
+                ip[index..].chars().next().unwrap(),
             )
             .into());
         }
@@ -1567,14 +1444,10 @@ fn validate_ip_v_future(ip: &str) -> Result<(), IriParseError> {
 
 #[inline]
 fn validate_port(port: &str) -> Result<(), IriParseError> {
-    let mut chars = port.bytes();
-    for c in &mut chars {
+    for (index, c) in port.bytes().enumerate() {
         if !c.is_ascii_digit() {
             return Err(IriParseErrorKind::InvalidPortCharacter(
-                port[port.len() - chars.len() - 1..]
-                    .chars()
-                    .next()
-                    .unwrap_or_default(),
+                port[index..].chars().next().unwrap(),
             )
             .into());
         }
@@ -1584,54 +1457,27 @@ fn validate_port(port: &str) -> Result<(), IriParseError> {
 
 #[inline]
 fn validate_path(path: &str) -> Result<(), IriParseError> {
-    const PCHAR_OR_SLASH: [bool; 256] = {
-        let mut allowed = [false; 256];
-        set_pchar(&mut allowed);
-        allowed[b'/' as usize] = true;
-        allowed
-    };
-
-    validate_code_point_or_echar(path, PCHAR_OR_SLASH, |c| {
-        c.is_ascii() && PCHAR_OR_SLASH[c as usize] || is_ucschar(c)
-    })
+    validate_code_point_or_echar(path, &PCHAR_OR_SLASH, is_ucschar)
 }
 
 #[inline]
 fn validate_query(query: &str) -> Result<(), IriParseError> {
-    const PCHAR_OR_SLASH_OR_QUESTION_MARK: [bool; 256] = {
-        let mut allowed = [false; 256];
-        set_pchar(&mut allowed);
-        allowed[b'/' as usize] = true;
-        allowed[b'?' as usize] = true;
-        allowed
-    };
-
-    validate_code_point_or_echar(query, PCHAR_OR_SLASH_OR_QUESTION_MARK, |c| {
-        c.is_ascii() && PCHAR_OR_SLASH_OR_QUESTION_MARK[c as usize]
-            || is_ucschar(c)
+    validate_code_point_or_echar(query, &PCHAR_OR_SLASH_OR_QUESTION_MARK, |c| {
+        is_ucschar(c)
             || matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
     })
 }
 
 #[inline]
 fn validate_fragment(fragment: &str) -> Result<(), IriParseError> {
-    const PCHAR_OR_SLASH_OR_QUESTION_MARK: [bool; 256] = {
-        let mut allowed = [false; 256];
-        set_pchar(&mut allowed);
-        allowed[b'/' as usize] = true;
-        allowed[b'?' as usize] = true;
-        allowed
-    };
-    validate_code_point_or_echar(fragment, PCHAR_OR_SLASH_OR_QUESTION_MARK, |c| {
-        c.is_ascii() && PCHAR_OR_SLASH_OR_QUESTION_MARK[c as usize] || is_ucschar(c)
-    })
+    validate_code_point_or_echar(fragment, &PCHAR_OR_SLASH_OR_QUESTION_MARK, is_ucschar)
 }
 
 #[inline]
 fn validate_code_point_or_echar(
     input: &str,
-    ascii_validator: [bool; 256],
-    is_valid: impl Fn(char) -> bool,
+    ascii_validator: &[bool; 256],
+    is_valid_non_ascii: impl Fn(char) -> bool,
 ) -> Result<(), IriParseError> {
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -1653,7 +1499,7 @@ fn validate_code_point_or_echar(
             }
             0x80.. => {
                 let c = input[i..].chars().next().unwrap();
-                if !is_valid(c) {
+                if !is_valid_non_ascii(c) {
                     return Err(IriParseErrorKind::InvalidIriCodePoint(c).into());
                 }
                 i += c.len_utf8();
@@ -1710,12 +1556,31 @@ const fn set_sub_delims(allowed: &mut [bool; 256]) {
     allowed[b'=' as usize] = true;
 }
 
-const fn set_pchar(allowed: &mut [bool; 256]) {
-    set_unreserved(allowed);
-    set_sub_delims(allowed);
+const UNRESERVED_SUB_DELIMS: [bool; 256] = {
+    let mut allowed = [false; 256];
+    set_unreserved(&mut allowed);
+    set_sub_delims(&mut allowed);
+    allowed
+};
+
+const UNRESERVED_SUB_DELIMS_OR_COLON: [bool; 256] = {
+    let mut allowed = UNRESERVED_SUB_DELIMS;
     allowed[b':' as usize] = true;
+    allowed
+};
+
+const PCHAR_OR_SLASH: [bool; 256] = {
+    let mut allowed = UNRESERVED_SUB_DELIMS_OR_COLON;
     allowed[b'@' as usize] = true;
-}
+    allowed[b'/' as usize] = true;
+    allowed
+};
+
+const PCHAR_OR_SLASH_OR_QUESTION_MARK: [bool; 256] = {
+    let mut allowed = PCHAR_OR_SLASH;
+    allowed[b'?' as usize] = true;
+    allowed
+};
 
 #[inline]
 fn is_ucschar(c: char) -> bool {
@@ -1780,120 +1645,113 @@ fn resolve<T1: Deref<Target = str>, T2: Deref<Target = str>>(
     output_buffer: &mut impl OutputBuffer,
 ) -> (IriElementsPositions, Option<IriParseErrorKind>) {
     let mut error = None;
-    let positions = if relative.is_absolute() {
-        output_buffer.reserve_exact(relative.iri.len());
-        output_buffer.push_str(&relative.iri[..relative.positions.authority_end]);
-        write_path_without_dot_segments_to(
-            relative.path(),
-            output_buffer,
-            relative.positions.authority_end,
-            false,
-        );
-        let path_end = output_buffer.as_str().len();
-        output_buffer.push_str(&relative.iri[relative.positions.path_end..]);
-        IriElementsPositions {
-            scheme_end: relative.positions.scheme_end,
-            authority_end: relative.positions.authority_end,
-            path_end,
-            query_end: path_end + (relative.positions.query_end - relative.positions.path_end),
-        }
-    } else if relative.positions.authority_end > 0 {
-        output_buffer.reserve_exact(base.positions.scheme_end + relative.iri.len());
-        output_buffer.push_str(&base.iri[..base.positions.scheme_end]);
-        output_buffer.push_str(&relative.iri[..relative.positions.authority_end]);
-        write_path_without_dot_segments_to(
-            relative.path(),
-            output_buffer,
-            base.positions.scheme_end + relative.positions.authority_end,
-            false,
-        );
-        let path_end = output_buffer.as_str().len();
-        output_buffer.push_str(&relative.iri[relative.positions.path_end..]);
-        IriElementsPositions {
-            scheme_end: base.positions.scheme_end,
-            authority_end: base.positions.scheme_end + relative.positions.authority_end,
-            path_end,
-            query_end: path_end + (relative.positions.query_end - relative.positions.path_end),
-        }
-    } else if relative.positions.path_end > 0 {
-        if relative.iri.starts_with('/') {
-            output_buffer.reserve_exact(base.positions.authority_end + relative.iri.len());
-            output_buffer.push_str(&base.iri[..base.positions.authority_end]);
-            write_path_without_dot_segments_to(
-                &relative.iri[..relative.positions.path_end],
-                output_buffer,
-                base.positions.authority_end,
-                false,
-            );
-        } else if base.positions.authority_end > base.positions.scheme_end
-            && base.positions.authority_end == base.positions.path_end
-        {
-            output_buffer.reserve_exact(
-                base.positions.authority_end
-                    + 1
-                    + (relative.iri.len() - relative.positions.authority_end),
-            );
-            output_buffer.push_str(&base.iri[..base.positions.authority_end]);
+    let positions = if relative.positions.path_end > 0 {
+        let (scheme_end, authority_end) = if relative.is_absolute() {
+            let authority_end = relative.positions.authority_end;
+            output_buffer.reserve_exact(relative.iri.len());
+            output_buffer.push_str(&relative.iri[..authority_end]);
             write_path_without_dot_segments_to(
                 relative.path(),
                 output_buffer,
-                base.positions.authority_end,
-                true,
-            );
-        } else if let Some(last_slash_position) = memrchr(b'/', base.path().as_bytes()) {
-            if base.positions.scheme_end == 0 && &base.path()[last_slash_position + 1..] == ".." {
-                // we don't support ".." when resolving against relative paths
-                error = Some(IriParseErrorKind::ResolvingDotSegmentsNonHierarchical);
-            }
-            output_buffer.reserve_exact(
-                base.positions.authority_end
-                    + last_slash_position
-                    + (relative.iri.len() - relative.positions.authority_end)
-                    + 1,
-            );
-            output_buffer.push_str(&base.iri[..base.positions.authority_end]);
-            write_path_without_dot_segments_to(
-                &base.path()[..last_slash_position + 1],
-                output_buffer,
-                base.positions.authority_end,
+                authority_end,
                 false,
             );
-            let with_prefix_slash = if output_buffer.as_str().ends_with('/') {
-                output_buffer.truncate(output_buffer.as_str().len() - 1);
-                true
-            } else {
-                false
-            };
+            (relative.positions.scheme_end, authority_end)
+        } else if relative.positions.authority_end > 0 {
+            let scheme_end = base.positions.scheme_end;
+            let authority_end = scheme_end + relative.positions.authority_end;
+            output_buffer.reserve_exact(scheme_end + relative.iri.len());
+            output_buffer.push_str(&base.iri[..scheme_end]);
+            output_buffer.push_str(&relative.iri[..relative.positions.authority_end]);
             write_path_without_dot_segments_to(
                 relative.path(),
                 output_buffer,
-                base.positions.authority_end,
-                with_prefix_slash,
+                authority_end,
+                false,
             );
+            (scheme_end, authority_end)
         } else {
-            if base.positions.authority_end == 0
-                && (relative.path().split('/').any(|c| c == "..") || base.path() == "..")
+            if relative.iri.starts_with('/') {
+                output_buffer.reserve_exact(base.positions.authority_end + relative.iri.len());
+                output_buffer.push_str(&base.iri[..base.positions.authority_end]);
+                write_path_without_dot_segments_to(
+                    &relative.iri[..relative.positions.path_end],
+                    output_buffer,
+                    base.positions.authority_end,
+                    false,
+                );
+            } else if base.positions.authority_end > base.positions.scheme_end
+                && base.positions.authority_end == base.positions.path_end
             {
-                // we don't support ".." when resolving against relative paths
-                error = Some(IriParseErrorKind::ResolvingDotSegmentsNonHierarchical);
+                output_buffer.reserve_exact(
+                    base.positions.authority_end
+                        + 1
+                        + (relative.iri.len() - relative.positions.authority_end),
+                );
+                output_buffer.push_str(&base.iri[..base.positions.authority_end]);
+                write_path_without_dot_segments_to(
+                    relative.path(),
+                    output_buffer,
+                    base.positions.authority_end,
+                    true,
+                );
+            } else if let Some(last_slash_position) = memrchr(b'/', base.path().as_bytes()) {
+                if base.positions.scheme_end == 0 && &base.path()[last_slash_position + 1..] == ".."
+                {
+                    // we don't support ".." when resolving against relative paths
+                    error = Some(IriParseErrorKind::ResolvingDotSegmentsNonHierarchical);
+                }
+                output_buffer.reserve_exact(
+                    base.positions.authority_end
+                        + last_slash_position
+                        + (relative.iri.len() - relative.positions.authority_end)
+                        + 1,
+                );
+                output_buffer.push_str(&base.iri[..base.positions.authority_end]);
+                write_path_without_dot_segments_to(
+                    &base.path()[..last_slash_position + 1],
+                    output_buffer,
+                    base.positions.authority_end,
+                    false,
+                );
+                let with_prefix_slash = if output_buffer.as_str().ends_with('/') {
+                    output_buffer.truncate(output_buffer.as_str().len() - 1);
+                    true
+                } else {
+                    false
+                };
+                write_path_without_dot_segments_to(
+                    relative.path(),
+                    output_buffer,
+                    base.positions.authority_end,
+                    with_prefix_slash,
+                );
+            } else {
+                if base.positions.authority_end == 0
+                    && (relative.path().split('/').any(|c| c == "..") || base.path() == "..")
+                {
+                    // we don't support ".." when resolving against relative paths
+                    error = Some(IriParseErrorKind::ResolvingDotSegmentsNonHierarchical);
+                }
+                output_buffer.reserve_exact(
+                    base.positions.authority_end
+                        + (relative.iri.len() - relative.positions.authority_end),
+                );
+                output_buffer.push_str(&base.iri[..base.positions.authority_end]);
+                write_path_without_dot_segments_to(
+                    relative.path(),
+                    output_buffer,
+                    base.positions.authority_end,
+                    false,
+                );
             }
-            output_buffer.reserve_exact(
-                base.positions.authority_end
-                    + (relative.iri.len() - relative.positions.authority_end),
-            );
-            output_buffer.push_str(&base.iri[..base.positions.authority_end]);
-            write_path_without_dot_segments_to(
-                relative.path(),
-                output_buffer,
-                base.positions.authority_end,
-                false,
-            );
-        }
+            (base.positions.scheme_end, base.positions.authority_end)
+        };
         let path_end = output_buffer.as_str().len();
         output_buffer.push_str(&relative.iri[relative.positions.path_end..]);
         IriElementsPositions {
-            scheme_end: base.positions.scheme_end,
-            authority_end: base.positions.authority_end,
+            scheme_end,
+            authority_end,
             path_end,
             query_end: path_end + (relative.positions.query_end - relative.positions.path_end),
         }

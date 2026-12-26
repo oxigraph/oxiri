@@ -191,59 +191,60 @@ fn iri_parse_relative(c: &mut Criterion) {
     }
 }
 
-fn iri_resolve(c: &mut Criterion) {
-    let examples = [
-        "g:h",
-        "g",
-        "g/",
-        "/g",
-        "//g",
-        "?y",
-        "g?y",
-        "#s",
-        "g#s",
-        "g?y#s",
-        ";x",
-        "g;x",
-        "g;x?y#s",
-        "",
-        ".",
-        "./",
-        "./g",
-        "..",
-        "../",
-        "../g",
-        "../..",
-        "../../",
-        "../../g",
-        "../../../g",
-        "../../../../g",
-        "/./g",
-        "/../g",
-        "g.",
-        ".g",
-        "g..",
-        "..g",
-        "./../g",
-        "./g/.",
-        "g/./h",
-        "g/../h",
-        "g;x=1/./y",
-        "g;x=1/../y",
-        "g?y/./x",
-        "g?y/../x",
-        "g#s/./x",
-        "g#s/../x",
-        "http:g",
-        "./g:h",
-    ];
+const RESOLUTION_BASE: &str = "http://a/b/c/d;p?q";
+const REL_EXAMPLES: &[&str] = &[
+    "g:h",
+    "g",
+    "g/",
+    "/g",
+    "//g",
+    "?y",
+    "g?y",
+    "#s",
+    "g#s",
+    "g?y#s",
+    ";x",
+    "g;x",
+    "g;x?y#s",
+    "",
+    ".",
+    "./",
+    "./g",
+    "..",
+    "../",
+    "../g",
+    "../..",
+    "../../",
+    "../../g",
+    "../../../g",
+    "../../../../g",
+    "/./g",
+    "/../g",
+    "g.",
+    ".g",
+    "g..",
+    "..g",
+    "./../g",
+    "./g/.",
+    "g/./h",
+    "g/../h",
+    "g;x=1/./y",
+    "g;x=1/../y",
+    "g?y/./x",
+    "g?y/../x",
+    "g#s/./x",
+    "g#s/../x",
+    "http:g",
+    "./g:h",
+];
 
-    let base = Iri::parse("http://a/b/c/d;p?q").unwrap();
+fn iri_resolve(c: &mut Criterion) {
+    let base = Iri::parse(RESOLUTION_BASE).unwrap();
 
     let mut buf = String::new();
     c.bench_function("Iri::resolve_into", |b| {
         b.iter(|| {
-            for relative in examples.iter() {
+            for relative in REL_EXAMPLES {
                 buf.clear();
                 black_box(base)
                     .resolve_into(&IriRef::parse(black_box(*relative)).unwrap(), &mut buf)
@@ -273,7 +274,7 @@ fn iri_resolve(c: &mut Criterion) {
     }
     c.bench_function("Iri::resolve_into_unchecked", |b| {
         b.iter(|| {
-            for relative in examples.iter() {
+            for relative in REL_EXAMPLES {
                 buf.clear();
                 black_box(base).resolve_into_unchecked(
                     &IriRef::parse_unchecked(black_box(*relative)),
@@ -306,55 +307,12 @@ fn iri_resolve(c: &mut Criterion) {
 }
 
 fn iri_relativize(c: &mut Criterion) {
-    let base = Iri::parse("http://a/b/c/d;p?q").unwrap();
-    let examples = [
-        "g:h",
-        "g",
-        "g/",
-        "/g",
-        "//g",
-        "?y",
-        "g?y",
-        "#s",
-        "g#s",
-        "g?y#s",
-        ";x",
-        "g;x",
-        "g;x?y#s",
-        "",
-        ".",
-        "./",
-        "./g",
-        "..",
-        "../",
-        "../g",
-        "../..",
-        "../../",
-        "../../g",
-        "../../../g",
-        "../../../../g",
-        "/./g",
-        "/../g",
-        "g.",
-        ".g",
-        "g..",
-        "..g",
-        "./../g",
-        "./g/.",
-        "g/./h",
-        "g/../h",
-        "g;x=1/./y",
-        "g;x=1/../y",
-        "g?y/./x",
-        "g?y/../x",
-        "g#s/./x",
-        "g#s/../x",
-        "http:g",
-        "./g:h",
-    ]
-    .into_iter()
-    .map(|iri| base.resolve(&IriRef::parse(iri).unwrap()).unwrap())
-    .collect::<Vec<_>>();
+    let base = Iri::parse(RESOLUTION_BASE).unwrap();
+    let examples = REL_EXAMPLES
+        .iter()
+        .copied()
+        .map(|iri| base.resolve(&IriRef::parse(iri).unwrap()).unwrap())
+        .collect::<Vec<_>>();
 
     c.bench_function("Iri::relativize", |b| {
         b.iter(|| {
