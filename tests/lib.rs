@@ -1245,6 +1245,7 @@ fn test_relativize_iri() {
             "//example.com//a",
         ),
         ("urn:ab", "urn:", "ab"),
+        ("urn:.hidden", "urn:", ".hidden"),
         ("urn:isbn:foo", "urn:", "urn:isbn:foo"),
         ("urn:is/bn:foo", "urn:", "is/bn:foo"),
         ("t:e/e/p", "t:e/s", "e/p"),
@@ -1290,6 +1291,7 @@ fn test_relativize_iri_fails() {
         ("http://example.com/./b", "http://example.com/s"),
         ("http://example.com/.", "http://example.com/s"),
         ("urn:.", "urn:"),
+        ("urn:..", "urn:"),
     ];
 
     for (iri, base) in examples {
